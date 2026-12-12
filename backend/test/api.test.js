@@ -9,12 +9,38 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 
 const pool = require('../src/db');
-const app = require('../src/app');
+const Contenedor = require('../src/contenedor');
+const crearApp = require('../src/app');
+const Notificador = require('../src/notificadores/Notificador');
 const { crearBD } = require('../scripts/crearBD');
-const { enviarPendientes, cambiarEnvio } = require('../src/recordatorios');
 
-let server, base;
+// Notificador que solo existe en las pruebas: ejecuta la función que se le dé,
+// así se puede forzar un fallo y comprobar los reintentos sin enviar correos.
+class NotificadorDePrueba extends Notificador {
+  constructor(funcion) {
+    super();
+    this.funcion = funcion;
+  }
+
+  async enviar(mensaje) {
+    return this.funcion(mensaje);
+  }
+}
+
+let server, base, contenedor, notificadorOriginal;
 let tokenProfesional, tokenAuxiliar;
+
+// cambia el canal de aviso del servicio de recordatorios; sin argumento, deja el original
+function cambiarEnvio(funcion) {
+  contenedor.recordatorios.notificador = funcion ? new NotificadorDePrueba(funcion) : notificadorOriginal;
+}
+
+const enviarPendientes = () => contenedor.recordatorios.enviarPendientes();
+
+// mueve una cita al pasado para poder marcarla como atendida o no asistió
+async function adelantarCita(id) {
+  await pool.query(`UPDATE citas SET fecha_hora = NOW() - INTERVAL '1 hour' WHERE id = $1`, [id]);
+}
 
 async function api(metodo, ruta, cuerpo, token) {
   const r = await fetch(base + ruta, {
@@ -47,7 +73,9 @@ before(async () => {
   );
   await crearBD(); // carga los datos de prueba
 
-  server = app.listen(0);
+  contenedor = new Contenedor(pool, process.env);
+  notificadorOriginal = contenedor.recordatorios.notificador;
+  server = crearApp(contenedor).listen(0);
   base = `http://127.0.0.1:${server.address().port}`;
 
   tokenProfesional = (await api('POST', '/api/auth/login', { email: 'profesional@consultorio.test', password: 'Profesional123' })).datos.token;
@@ -107,7 +135,7 @@ test('CP-05 no se puede reprogramar a un horario ocupado', async () => {
 
 test('CP-06 cancelar una cita cancela su recordatorio y la cierra', async () => {
   const c = await api('POST', '/api/citas', { paciente_id: 4, fecha_hora: futuro(14, 9, 0) }, tokenAuxiliar);
-  const r = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'cancelada', nota: 'No puede asistir' }, tokenAuxiliar);
+  const r = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'cancelada', nota: 'No puede asistir', confirmado: true }, tokenAuxiliar);
   assert.equal(r.status, 200);
 
   const rec = await pool.query('SELECT estado FROM recordatorios WHERE cita_id = $1', [c.datos.id]);
@@ -122,7 +150,8 @@ test('CP-06 cancelar una cita cancela su recordatorio y la cierra', async () => 
 test('CP-07 marcar una ausencia queda en el historial de la cita', async () => {
   const c = await api('POST', '/api/citas', { paciente_id: 5, fecha_hora: futuro(16, 9, 0) }, tokenAuxiliar);
   await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'confirmada' }, tokenAuxiliar);
-  const r = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'no_asistio' }, tokenAuxiliar);
+  await adelantarCita(c.datos.id);
+  const r = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'no_asistio', confirmado: true }, tokenAuxiliar);
   assert.equal(r.status, 200);
 
   const h = await api('GET', `/api/citas/${c.datos.id}/historial`, null, tokenAuxiliar);
@@ -291,4 +320,81 @@ test('CP-17 restaurar un respaldo devuelve los datos como estaban', async () => 
 test('CP-18 no se aceptan nombres de respaldo raros ni inexistentes', async () => {
   assert.equal((await api('POST', '/api/respaldos/..%2F..%2Fetc%2Fpasswd/restaurar', null, tokenProfesional)).status, 400);
   assert.equal((await api('POST', '/api/respaldos/respaldo-no-existe.json/restaurar', null, tokenProfesional)).status, 400);
+});
+
+// ---------- Reglas nuevas de la actividad 5 ----------
+
+test('CP-19 no se puede marcar atendida ni no asistió una cita que todavía no empieza', async () => {
+  const c = await api('POST', '/api/citas', { paciente_id: 1, fecha_hora: futuro(30, 9, 0) }, tokenAuxiliar);
+  for (const estado of ['atendida', 'no_asistio']) {
+    const r = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado, confirmado: true }, tokenAuxiliar);
+    assert.equal(r.status, 409);
+    assert.match(r.datos.error, /todavía no ha empezado/);
+  }
+  // la cita quedó como estaba y no se anotó ningún cambio
+  const h = await api('GET', `/api/citas/${c.datos.id}/historial`, null, tokenAuxiliar);
+  assert.deepEqual(h.datos.map((x) => x.estado_nuevo), ['programada']);
+});
+
+test('CP-19b una cita que ya empezó sí se puede marcar como atendida', async () => {
+  const c = await api('POST', '/api/citas', { paciente_id: 2, fecha_hora: futuro(31, 9, 0) }, tokenAuxiliar);
+  await adelantarCita(c.datos.id);
+  const r = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'atendida', confirmado: true }, tokenAuxiliar);
+  assert.equal(r.status, 200);
+  assert.equal(r.datos.estado, 'atendida');
+});
+
+test('CP-20 pasar a un estado definitivo exige confirmación explícita', async () => {
+  const c = await api('POST', '/api/citas', { paciente_id: 3, fecha_hora: futuro(32, 9, 0) }, tokenAuxiliar);
+  const sin = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'cancelada' }, tokenAuxiliar);
+  assert.equal(sin.status, 400);
+  assert.match(sin.datos.error, /confirmación/);
+  assert.equal((await pool.query('SELECT estado FROM citas WHERE id = $1', [c.datos.id])).rows[0].estado, 'programada');
+
+  // confirmar no es un estado definitivo: no pide confirmación
+  const conf = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'confirmada' }, tokenAuxiliar);
+  assert.equal(conf.status, 200);
+
+  // atendida sin confirmación también se rechaza, aunque la cita ya haya empezado
+  await adelantarCita(c.datos.id);
+  const sinAtendida = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'atendida' }, tokenAuxiliar);
+  assert.equal(sinAtendida.status, 400);
+  const con = await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'atendida', confirmado: true }, tokenAuxiliar);
+  assert.equal(con.status, 200);
+});
+
+test('CP-21 el profesional agrega una nota correctiva a una cita cerrada y queda en su historial', async () => {
+  const c = await api('POST', '/api/citas', { paciente_id: 5, fecha_hora: futuro(33, 9, 0) }, tokenAuxiliar);
+  await adelantarCita(c.datos.id);
+  await api('PATCH', `/api/citas/${c.datos.id}/estado`, { estado: 'no_asistio', confirmado: true }, tokenAuxiliar);
+
+  const texto = 'Se marcó por error: el paciente sí asistió';
+  const r = await api('POST', `/api/citas/${c.datos.id}/notas`, { nota: texto }, tokenProfesional);
+  assert.equal(r.status, 201);
+
+  // el estado definitivo se respeta: la nota no lo cambia
+  assert.equal((await pool.query('SELECT estado FROM citas WHERE id = $1', [c.datos.id])).rows[0].estado, 'no_asistio');
+
+  // la nota queda visible en el historial de la cita, con su autor
+  const h = await api('GET', `/api/citas/${c.datos.id}/historial`, null, tokenProfesional);
+  const ultimo = h.datos[h.datos.length - 1];
+  assert.equal(ultimo.nota, texto);
+  assert.equal(ultimo.estado_anterior, 'no_asistio');
+  assert.equal(ultimo.estado_nuevo, 'no_asistio');
+  assert.equal(ultimo.usuario, 'Dra. Laura Mejía');
+  assert.equal(h.datos.length, 3); // creada, cambio de estado y la nota
+
+  const b = await api('GET', '/api/bitacora', null, tokenProfesional);
+  assert.ok(b.datos.some((x) => x.accion === 'nota_cita'));
+});
+
+test('CP-21b la auxiliar no puede agregar notas y una nota vacía o demasiado larga se rechaza', async () => {
+  const c = await api('POST', '/api/citas', { paciente_id: 4, fecha_hora: futuro(34, 9, 0) }, tokenAuxiliar);
+  const ruta = `/api/citas/${c.datos.id}/notas`;
+  assert.equal((await api('POST', ruta, { nota: 'Intento de la auxiliar' }, tokenAuxiliar)).status, 403);
+  assert.equal((await api('POST', ruta, { nota: '   ' }, tokenProfesional)).status, 400);
+  assert.equal((await api('POST', ruta, { nota: 'x'.repeat(201) }, tokenProfesional)).status, 400);
+  assert.equal((await api('POST', '/api/citas/999999/notas', { nota: 'No existe' }, tokenProfesional)).status, 404);
+  // la de 200 caracteres es el límite y sí se acepta
+  assert.equal((await api('POST', ruta, { nota: 'x'.repeat(200) }, tokenProfesional)).status, 201);
 });

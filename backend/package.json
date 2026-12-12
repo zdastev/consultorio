@@ -9,7 +9,7 @@
     "crear-bd": "node scripts/crearBD.js",
     "respaldo": "node scripts/respaldo.js crear",
     "restaurar": "node scripts/respaldo.js restaurar",
-    "test": "node --test test/api.test.js"
+    "test": "node --test test/api.test.js test/cita.test.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

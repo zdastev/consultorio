@@ -93,7 +93,7 @@ button.primario:hover { background: var(--acento-oscuro); }
 button.peligro { color: var(--peligro); }
 button.peligro:hover { border-color: var(--peligro); }
 button.enlace { background: none; border: 0; color: var(--acento); text-decoration: underline; padding: 6px 4px; }
-button:disabled { opacity: 0.6; cursor: wait; }
+button:disabled { opacity: 0.6; cursor: not-allowed; }
 
 /* ---------- formularios ---------- */
 label { display: flex; flex-direction: column; gap: 4px; font-size: 0.95rem; font-weight: 700; flex: 1; }

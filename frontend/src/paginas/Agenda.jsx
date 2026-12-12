@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, formatoFecha, formatoHora } from '../api.js';
+import { sugerirHorario } from '../utilidades/sugerirHorario.js';
 
 const NOMBRE_ESTADO = {
   programada: 'Programada',
@@ -35,7 +36,7 @@ function inicioDelDia(fecha) {
   return f;
 }
 
-export default function Agenda() {
+export default function Agenda({ esProfesional = false }) {
   const [dia, setDia] = useState(inicioDelDia(new Date()));
   const [citas, setCitas] = useState([]);
   const [pacientes, setPacientes] = useState([]);
@@ -46,32 +47,38 @@ export default function Agenda() {
   const [reprogramando, setReprogramando] = useState(null); // id de la cita
   const [fechaNueva, setFechaNueva] = useState('');
   const [historiales, setHistoriales] = useState({}); // id de cita -> lista
+  const [notas, setNotas] = useState({}); // id de cita -> texto de la nota que se está escribiendo
 
-  async function cargar() {
+  // la fecha que propone el formulario: hoy, la siguiente media hora libre; otro día, las 9:00
+  function proponerHorario(diaBase, citasDelDia) {
+    setNueva((n) => ({
+      ...n,
+      fecha_hora: paraInput(
+        sugerirHorario({ dia: diaBase, ahora: new Date(), citas: citasDelDia, duracionMin: Number(n.duracion_min) || 30 })
+      ),
+    }));
+  }
+
+  async function cargar(proponer = false) {
     const hasta = new Date(dia);
     hasta.setDate(hasta.getDate() + 1);
     try {
       const datos = await api(`/api/citas?desde=${dia.toISOString()}&hasta=${hasta.toISOString()}`);
       setCitas(datos);
+      if (proponer) proponerHorario(dia, datos);
     } catch (e) {
       setError(e.message);
     }
   }
 
+  // al cambiar de día se vuelve a proponer la hora del formulario
   useEffect(() => {
-    cargar();
+    cargar(true);
   }, [dia]);
 
   useEffect(() => {
     api('/api/pacientes').then(setPacientes).catch((e) => setError(e.message));
   }, []);
-
-  // cuando cambia el día, la fecha por defecto del formulario acompaña
-  useEffect(() => {
-    const f = new Date(dia);
-    f.setHours(9, 0, 0, 0);
-    setNueva((n) => ({ ...n, fecha_hora: paraInput(f) }));
-  }, [dia]);
 
   function moverDia(cantidad) {
     const f = new Date(dia);
@@ -109,13 +116,32 @@ export default function Agenda() {
     }, 'Cita agendada');
   }
 
-  function cambiarEstado(cita, estado, textoOk) {
-    accion(() => api(`/api/citas/${cita.id}/estado`, { method: 'PATCH', body: { estado } }), textoOk);
+  function cambiarEstado(cita, estado, textoOk, confirmado = false) {
+    accion(() => api(`/api/citas/${cita.id}/estado`, { method: 'PATCH', body: { estado, confirmado } }), textoOk);
   }
 
-  function cancelar(cita) {
-    if (!window.confirm(`¿Cancelar la cita de ${cita.paciente}?`)) return;
-    cambiarEstado(cita, 'cancelada', 'Cita cancelada');
+  // cancelada, atendida y no asistió son estados definitivos: antes se pide confirmar
+  function cambiarADefinitivo(cita, estado, textoOk, pregunta) {
+    const aviso = `${pregunta}\n\nEs un estado definitivo: no se puede deshacer. Si después hay que corregir algo, el profesional puede agregar una nota en el historial de la cita.`;
+    if (!window.confirm(aviso)) return;
+    cambiarEstado(cita, estado, textoOk, true);
+  }
+
+  // no se puede marcar atendida ni no asistió una cita que todavía no empieza
+  const yaEmpezo = (c) => new Date(c.fecha_hora) <= new Date();
+  const AVISO_NO_EMPEZADA = 'Disponible cuando la cita haya empezado';
+
+  async function agregarNota(cita) {
+    setError('');
+    setAviso('');
+    try {
+      await api(`/api/citas/${cita.id}/notas`, { method: 'POST', body: { nota: notas[cita.id] || '' } });
+      setNotas({ ...notas, [cita.id]: '' });
+      setHistoriales({ ...historiales, [cita.id]: await api(`/api/citas/${cita.id}/historial`) });
+      setAviso('Nota agregada al historial');
+    } catch (e) {
+      setError(e.message);
+    }
   }
 
   function reprogramar(cita) {
@@ -184,9 +210,30 @@ export default function Agenda() {
               {abierta(c) && (
                 <>
                   <button onClick={() => { setReprogramando(c.id); setFechaNueva(paraInput(new Date(c.fecha_hora))); }}>Reprogramar</button>
-                  <button onClick={() => cambiarEstado(c, 'atendida', 'Cita marcada como atendida')}>Atendida</button>
-                  <button onClick={() => cambiarEstado(c, 'no_asistio', 'Ausencia registrada')}>No asistió</button>
-                  <button className="peligro" onClick={() => cancelar(c)}>Cancelar</button>
+                  <button
+                    disabled={!yaEmpezo(c)}
+                    title={yaEmpezo(c) ? '' : AVISO_NO_EMPEZADA}
+                    onClick={() =>
+                      cambiarADefinitivo(c, 'atendida', 'Cita marcada como atendida', `¿Marcar como atendida la cita de ${c.paciente}?`)
+                    }
+                  >
+                    Atendida
+                  </button>
+                  <button
+                    disabled={!yaEmpezo(c)}
+                    title={yaEmpezo(c) ? '' : AVISO_NO_EMPEZADA}
+                    onClick={() =>
+                      cambiarADefinitivo(c, 'no_asistio', 'Ausencia registrada', `¿Registrar que ${c.paciente} no asistió?`)
+                    }
+                  >
+                    No asistió
+                  </button>
+                  <button
+                    className="peligro"
+                    onClick={() => cambiarADefinitivo(c, 'cancelada', 'Cita cancelada', `¿Cancelar la cita de ${c.paciente}?`)}
+                  >
+                    Cancelar
+                  </button>
                 </>
               )}
               <button className="enlace" onClick={() => verHistorial(c)}>
@@ -213,8 +260,23 @@ export default function Agenda() {
                     {NOMBRE_ESTADO[h.estado_nuevo]}
                     {h.estado_nuevo === 'reprogramada' && h.fecha_anterior && ` (antes ${formatoFecha(h.fecha_anterior)})`}
                     {h.usuario && ` · ${h.usuario}`}
+                    {h.nota && <em> — {h.nota}</em>}
                   </li>
                 ))}
+                {esProfesional && (
+                  <li>
+                    <label>
+                      Nota correctiva (máx. 200 caracteres)
+                      <input
+                        type="text"
+                        maxLength="200"
+                        value={notas[c.id] || ''}
+                        onChange={(e) => setNotas({ ...notas, [c.id]: e.target.value })}
+                      />
+                    </label>{' '}
+                    <button onClick={() => agregarNota(c)}>Agregar nota</button>
+                  </li>
+                )}
               </ul>
             )}
           </li>

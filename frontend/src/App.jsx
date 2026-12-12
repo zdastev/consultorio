@@ -62,7 +62,7 @@ export default function App() {
       </aside>
 
       <main className="contenido">
-        {vista === 'agenda' && <Agenda />}
+        {vista === 'agenda' && <Agenda esProfesional={esProfesional} />}
         {vista === 'pacientes' && <Pacientes esProfesional={esProfesional} abrirHistoria={abrirHistoria} />}
         {vista === 'historia' && esProfesional && <Historia pacienteInicial={pacienteHistoria} />}
         {vista === 'bitacora' && esProfesional && <Bitacora />}
